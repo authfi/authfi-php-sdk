@@ -540,7 +540,7 @@ test('refuses every token when no audience is configured', function() {
 });
 
 test("AuthFI's own audience is a configuration error", function() {
-    foreach ([ISSUER, ISSUER . '/mcp', ISSUER . '/anything'] as $a) {
+    foreach ([ISSUER, ISSUER . '/gateway/mcp', ISSUER . '/gateway/llm', ISSUER . '/anything'] as $a) {
         assert_throws(InvalidArgumentException::class, fn() => new AuthFI('acme', null, audience: $a));
     }
 });
@@ -898,10 +898,10 @@ test('a plain-http loopback jwks_uri is refused for a remote https issuer', func
 });
 
 test("AuthFI's own audience is recognised after case and default-port normalisation", function() {
-    foreach (['https://ACME.authfi.io/mcp', 'https://acme.authfi.io:443/mcp', 'HTTPS://acme.authfi.io'] as $a) {
+    foreach (['https://ACME.authfi.io/gateway/mcp', 'https://acme.authfi.io:443/gateway/mcp', 'HTTPS://acme.authfi.io'] as $a) {
         assert_throws(InvalidArgumentException::class, fn() => new AuthFI('acme', null, audience: $a));
     }
-    new AuthFI('acme', null, audience: 'https://acme.authfi.io.evil.example/mcp');
+    new AuthFI('acme', null, audience: 'https://acme.authfi.io.evil.example/gateway/mcp');
 });
 
 test('a discovery answer that is not an object falls back to the next document', function() {
@@ -958,7 +958,7 @@ test('a non-loopback http jwks_uri is refused even for a loopback issuer', funct
 });
 
 test('a trailing-dot host is still AuthFI\'s own audience', function() {
-    assert_throws(InvalidArgumentException::class, fn() => new AuthFI('acme', null, audience: 'https://acme.authfi.io./mcp'));
+    assert_throws(InvalidArgumentException::class, fn() => new AuthFI('acme', null, audience: 'https://acme.authfi.io./gateway/mcp'));
 });
 
 echo "Results: $passed passed, $failed failed\n";
