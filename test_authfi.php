@@ -540,7 +540,7 @@ test('refuses every token when no audience is configured', function() {
 });
 
 test("AuthFI's own audience is a configuration error", function() {
-    foreach ([ISSUER, ISSUER . '/gateway/mcp', ISSUER . '/gateway/llm', ISSUER . '/anything'] as $a) {
+    foreach ([ISSUER, ISSUER . '/mcp', ISSUER . '/gateway/mcp', ISSUER . '/gateway/llm', ISSUER . '/gateway/a2a', ISSUER . '/gateway/otlp', ISSUER . '/anything'] as $a) {
         assert_throws(InvalidArgumentException::class, fn() => new AuthFI('acme', null, audience: $a));
     }
 });
