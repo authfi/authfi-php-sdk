@@ -26,8 +26,10 @@ use Firebase\JWT\JWT;
 use Firebase\JWT\Key;
 
 class AuthFI {
-    /** The only signing algorithms a token may use: RS256 (people, machines) and EdDSA (AI agents). */
-    public const ALLOWED_ALGS = ['RS256', 'EdDSA'];
+    /** The only signing algorithms a token may use: RS256, ES256 and EdDSA. The issuer's key for the token's kid decides which one applies. */
+    public const ALLOWED_ALGS = ['RS256', 'ES256', 'EdDSA'];
+    /** DER SubjectPublicKeyInfo prefix of an uncompressed P-256 public key (id-ecPublicKey, prime256v1). */
+    private const P256_SPKI_PREFIX = '3059301306072a8648ce3d020106082a8648ce3d030107034200';
     /** An access token's `typ` header (RFC 9068). An ID token carries `JWT`, so it is never accepted. */
     public const ACCESS_TOKEN_TYPES = ['at+jwt', 'application/at+jwt'];
     public const VERSION = '0.2.0';
@@ -118,7 +120,7 @@ class AuthFI {
     /**
      * Verify an access token and return its claims.
      *
-     * Requires: a compact JWS of three parts; alg RS256 or EdDSA, matching the issuer's
+     * Requires: a compact JWS of three parts; alg RS256, ES256 or EdDSA, matching the issuer's
      * published key for the token's kid; typ at+jwt; a valid signature; iss equal to the
      * configured issuer; aud containing a configured audience; exp present and not past;
      * sub present. Any failure throws AuthFIException (401) with a fixed message that
@@ -161,6 +163,12 @@ class AuthFI {
 
         $key = $this->signingKey($kid, $alg);
 
+        if ($alg === 'ES256') {
+            $payload = $this->verifyEs256($parts, $key);
+            $this->validateClaims($payload);
+            return $payload;
+        }
+
         // firebase/php-jwt verifies the signature against exactly this key and algorithm
         // and enforces exp/nbf/iat with the leeway; the claims below are ours.
         $previousLeeway = JWT::$leeway;
@@ -175,6 +183,54 @@ class AuthFI {
 
         $this->validateClaims($payload);
         return $payload;
+    }
+
+    /**
+     * Verify an ES256 token: the 64-byte raw r||s JWS signature is converted to DER and checked
+     * with openssl over SHA-256 against the P-256 key. Any other signature length is refused,
+     * which includes a DER-encoded signature.
+     *
+     * @param string[] $parts the three compact segments.
+     */
+    private function verifyEs256(array $parts, Key $key): object {
+        $sig = $this->b64urlDecode($parts[2]);
+        if (strlen($sig) !== 64) {
+            throw new AuthFIException('Invalid token signature', 401);
+        }
+        $der = $this->rawEcSignatureToDer($sig);
+        $ok = openssl_verify($parts[0] . '.' . $parts[1], $der, $key->getKeyMaterial(), OPENSSL_ALGO_SHA256);
+        if ($ok !== 1) {
+            throw new AuthFIException('Invalid token signature', 401);
+        }
+        $json = base64_decode(strtr($parts[1], '-_', '+/'), true);
+        $payload = $json === false ? null : json_decode($json, false);
+        if (!is_object($payload)) {
+            throw new AuthFIException('Invalid token', 401);
+        }
+        $now = $this->now();
+        if (isset($payload->nbf) && is_numeric($payload->nbf) && $payload->nbf > $now + $this->leeway) {
+            throw new AuthFIException('Token not yet valid', 401);
+        }
+        if (isset($payload->iat) && is_numeric($payload->iat) && $payload->iat > $now + $this->leeway) {
+            throw new AuthFIException('Token not yet valid', 401);
+        }
+        if (isset($payload->exp) && is_numeric($payload->exp) && $now - $this->leeway >= $payload->exp) {
+            throw new AuthFIException('Token expired', 401);
+        }
+        return $payload;
+    }
+
+    /** Encode a raw 64-byte r||s ECDSA signature as an ASN.1 DER SEQUENCE of two INTEGERs. */
+    private function rawEcSignatureToDer(string $sig): string {
+        $int = static function (string $v): string {
+            $v = ltrim($v, "\0");
+            if ($v === '' || ord($v[0]) >= 0x80) {
+                $v = "\0" . $v;
+            }
+            return "\x02" . chr(strlen($v)) . $v;
+        };
+        $body = $int(substr($sig, 0, 32)) . $int(substr($sig, 32, 32));
+        return "\x30" . chr(strlen($body)) . $body;
     }
 
     private function decodeFailure(\Throwable $e): string {
@@ -290,6 +346,8 @@ class AuthFI {
             if ($kty !== 'RSA' || $this->bitLength($this->b64urlDecode((string) ($jwk['n'] ?? ''))) < 2048) {
                 throw new AuthFIException('Signing key does not match token algorithm', 401);
             }
+        } elseif ($alg === 'ES256') {
+            return $this->es256Key($jwk, $kty);
         } elseif ($kty !== 'OKP' || ($jwk['crv'] ?? null) !== 'Ed25519'
             || strlen($this->b64urlDecode((string) ($jwk['x'] ?? ''))) !== 32) {
             throw new AuthFIException('Signing key does not match token algorithm', 401);
@@ -303,6 +361,21 @@ class AuthFI {
             throw new AuthFIException('Invalid signing key', 401);
         }
         return $key;
+    }
+
+    /** A P-256 key from an EC JWK, as a PEM public key. A point off the curve is refused by openssl. */
+    private function es256Key(array $jwk, mixed $kty): Key {
+        $x = $this->b64urlDecode((string) ($jwk['x'] ?? ''));
+        $y = $this->b64urlDecode((string) ($jwk['y'] ?? ''));
+        if ($kty !== 'EC' || ($jwk['crv'] ?? null) !== 'P-256' || strlen($x) !== 32 || strlen($y) !== 32) {
+            throw new AuthFIException('Signing key does not match token algorithm', 401);
+        }
+        $der = hex2bin(self::P256_SPKI_PREFIX) . "\x04" . $x . $y;
+        $pem = "-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END PUBLIC KEY-----\n";
+        if (openssl_pkey_get_public($pem) === false) {
+            throw new AuthFIException('Invalid signing key', 401);
+        }
+        return new Key($pem, 'ES256');
     }
 
     /** The bit length of a big-endian unsigned integer. */
