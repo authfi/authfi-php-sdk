@@ -94,7 +94,35 @@ function ed_jwk(string $pub, string $kid, array $extra = []): array {
     return $extra + ['kty' => 'OKP', 'crv' => 'Ed25519', 'kid' => $kid, 'use' => 'sig', 'x' => b64url($pub)];
 }
 
+/** @return array{0:string,1:string,2:string} [private PEM, x (32 bytes), y (32 bytes)] of a fresh P-256 key. */
+function ec_key(): array {
+    $res = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_EC, 'curve_name' => 'prime256v1']);
+    openssl_pkey_export($res, $pem);
+    $ec = openssl_pkey_get_details($res)['ec'];
+    return [$pem, str_pad($ec['x'], 32, "\0", STR_PAD_LEFT), str_pad($ec['y'], 32, "\0", STR_PAD_LEFT)];
+}
+
+function ec_jwk(string $x, string $y, string $kid, array $extra = []): array {
+    return $extra + ['kty' => 'EC', 'crv' => 'P-256', 'alg' => 'ES256', 'kid' => $kid, 'use' => 'sig',
+        'x' => b64url($x), 'y' => b64url($y)];
+}
+
+/** Convert an ASN.1 DER ECDSA signature to raw 64-byte r||s. */
+function der_to_raw(string $der): string {
+    $off = 2;
+    $out = '';
+    for ($i = 0; $i < 2; $i++) {
+        $len = ord($der[$off + 1]);
+        $int = ltrim(substr($der, $off + 2, $len), "\0");
+        $out .= str_pad($int, 32, "\0", STR_PAD_LEFT);
+        $off += 2 + $len;
+    }
+    return $out;
+}
+
 [$RS_PEM, $RS_RSA] = rsa_key();
+[$EC_PEM, $EC_X, $EC_Y] = ec_key();
+[$ATTACKER_EC, , ] = ec_key();
 [$ATTACKER_PEM, $ATTACKER_RSA] = rsa_key();
 [$SMALL_PEM, $SMALL_RSA] = rsa_key(1024);
 [$ED_SECRET, $ED_PUBLIC] = ed_key();
@@ -102,7 +130,8 @@ function ed_jwk(string $pub, string $kid, array $extra = []): array {
 
 function jwks(array $extra = []): array {
     global $RS_RSA, $ED_PUBLIC;
-    return ['keys' => array_merge([rsa_jwk($RS_RSA, 'rs-1'), ed_jwk($ED_PUBLIC, 'ed-1')], $extra)];
+    global $EC_X, $EC_Y;
+    return ['keys' => array_merge([rsa_jwk($RS_RSA, 'rs-1'), ed_jwk($ED_PUBLIC, 'ed-1'), ec_jwk($EC_X, $EC_Y, 'ec-1')], $extra)];
 }
 
 function claims(array $over = []): array {
@@ -113,11 +142,14 @@ function claims(array $over = []): array {
 
 /** Sign by hand; $alg is written into the header and the signature made with $alg's primitive. */
 function hand(array $claims, string $alg, $secret, string $kid, ?string $typ = 'at+jwt', array $headerExtra = []): string {
-    $header = ['alg' => $alg, 'kid' => $kid] + $headerExtra;
+    $header = ['alg' => $alg === 'ES256-DER' ? 'ES256' : $alg, 'kid' => $kid] + $headerExtra;
     if ($typ !== null) $header['typ'] = $typ;
     $input = b64url(json_encode($header)) . '.' . b64url(json_encode($claims));
     if ($alg === 'EdDSA') {
         $sig = sodium_crypto_sign_detached($input, $secret);
+    } elseif ($alg === 'ES256' || $alg === 'ES256-DER') {
+        openssl_sign($input, $der, $secret, OPENSSL_ALGO_SHA256);
+        $sig = $alg === 'ES256' ? der_to_raw($der) : $der;
     } elseif ($alg === 'HS256') {
         $sig = hash_hmac('sha256', $input, $secret, true);
     } else {
@@ -129,6 +161,11 @@ function hand(array $claims, string $alg, $secret, string $kid, ?string $typ = '
 function rs256(array $claims, ?string $pem = null, string $kid = 'rs-1', ?string $typ = 'at+jwt'): string {
     global $RS_PEM;
     return hand($claims, 'RS256', $pem ?? $RS_PEM, $kid, $typ);
+}
+
+function es256(array $claims, ?string $pem = null, string $kid = 'ec-1', ?string $typ = 'at+jwt'): string {
+    global $EC_PEM;
+    return hand($claims, 'ES256', $pem ?? $EC_PEM, $kid, $typ);
 }
 
 function eddsa(array $claims, ?string $secret = null, string $kid = 'ed-1', ?string $typ = 'at+jwt'): string {
@@ -372,8 +409,8 @@ test('rejects a tampered payload', function() {
     refused(fn() => verify("$h.$forged.$s"));
 });
 
-test('rejects none, HS256, ES256 and PS256 before any key lookup', function() {
-    foreach (['none', 'HS256', 'ES256', 'PS256'] as $alg) {
+test('rejects none, HS256, ES384, RS384 and PS256 before any key lookup', function() {
+    foreach (['none', 'HS256', 'ES384', 'RS384', 'PS256'] as $alg) {
         $h = b64url(json_encode(['alg' => $alg, 'typ' => 'at+jwt', 'kid' => 'rs-1']));
         $t = "$h." . b64url(json_encode(claims())) . '.' . b64url('sig');
         $a = client();
@@ -481,6 +518,154 @@ test('rejects malformed tokens', function() {
     foreach (['not-a-jwt', 'a.b', 'a.b.c.d', '..', '', 'a..c', str_repeat('a', 20000) . '.b.c'] as $bad) {
         refused(fn() => client()->verifyToken($bad));
     }
+});
+
+echo "\nES256:\n";
+test('accepts an ES256 token', function() {
+    assert_eq('agt_2', verify(es256(claims(['sub' => 'agt_2', 'aud' => AUDIENCE])))->sub);
+});
+
+test('an ES256 key without an alg label is judged by its type', function() {
+    global $EC_X, $EC_Y;
+    $jwk = ec_jwk($EC_X, $EC_Y, 'ec-1');
+    unset($jwk['alg']);
+    assert_eq('usr_123', verify(es256(claims()), [], platform(['keys' => [$jwk]]))->sub);
+});
+
+test('an ES256 token with a short x and y of leading zeros still verifies', function() {
+    // Keys whose coordinates start with a zero byte are valid; sign until one appears or give up.
+    for ($i = 0; $i < 400; $i++) {
+        [$pem, $x, $y] = ec_key();
+        if ($x[0] === "\0" || $y[0] === "\0") {
+            assert_eq('usr_123', verify(es256(claims(), $pem), [], platform(['keys' => [ec_jwk($x, $y, 'ec-1')]]))->sub);
+            return;
+        }
+    }
+});
+
+test('ES256 signed by another key is refused', function() {
+    global $ATTACKER_EC;
+    refused(fn() => verify(es256(claims(), $ATTACKER_EC)), 'Invalid token signature');
+});
+
+test('ES256 with a tampered payload is refused', function() {
+    [$h, , $s] = explode('.', es256(claims(['permissions' => ['read:users']])));
+    $forged = b64url(json_encode(claims(['permissions' => ['delete:users']])));
+    refused(fn() => verify("$h.$forged.$s"), 'Invalid token signature');
+});
+
+test('an ES256 signature in DER form is refused', function() {
+    global $EC_PEM;
+    refused(fn() => verify(hand(claims(), 'ES256-DER', $EC_PEM, 'ec-1')), 'Invalid token signature');
+});
+
+test('an ES256 signature that is not 64 bytes is refused', function() {
+    [$h, $p, $s] = explode('.', es256(claims()));
+    $raw = base64_decode(strtr($s, '-_', '+/'));
+    foreach ([substr($raw, 0, 63), $raw . "\0", '', str_repeat("\0", 64)] as $bad) {
+        refused(fn() => verify("$h.$p." . ($bad === '' ? 'AA' : b64url($bad))), 'Invalid token signature');
+    }
+});
+
+test('an RS256 header on an EC key is refused', function() {
+    refused(fn() => verify(rs256(claims(), null, 'ec-1')));
+});
+
+test('an ES256 header on an RSA key is refused', function() {
+    global $RS_PEM;
+    refused(fn() => verify(hand(claims(), 'ES256', $RS_PEM, 'rs-1')));
+});
+
+test('an ES256 header on an Ed25519 key is refused', function() {
+    global $EC_PEM;
+    refused(fn() => verify(hand(claims(), 'ES256', $EC_PEM, 'ed-1')));
+});
+
+test('an EdDSA header on an EC key is refused', function() {
+    refused(fn() => verify(eddsa(claims(), null, 'ec-1')));
+});
+
+test('an RS256 or EdDSA header on an EC key that has no alg label is refused', function() {
+    global $EC_X, $EC_Y;
+    $jwk = ec_jwk($EC_X, $EC_Y, 'ec-1');
+    unset($jwk['alg']);
+    $web = platform(['keys' => [$jwk]]);
+    refused(fn() => verify(rs256(claims(), null, 'ec-1'), [], $web), 'Signing key does not match token algorithm');
+    refused(fn() => verify(eddsa(claims(), null, 'ec-1'), [], $web), 'Signing key does not match token algorithm');
+});
+
+test('an RS256 token against an RSA-shaped key of another kty is refused', function() {
+    global $RS_RSA;
+    foreach (['EC', 'OKP', 'oct'] as $kty) {
+        $web = platform(['keys' => [rsa_jwk($RS_RSA, 'rs-1', ['kty' => $kty])]]);
+        refused(fn() => verify(rs256(claims()), [], $web), 'Signing key does not match token algorithm');
+    }
+});
+
+test('an HS256 token signed with the EC public key as secret is refused', function() {
+    global $EC_X, $EC_Y;
+    $secret = json_encode(ec_jwk($EC_X, $EC_Y, 'ec-1')) . $EC_X . $EC_Y;
+    refused(fn() => verify(hand(claims(), 'HS256', $secret, 'ec-1')));
+});
+
+test('an ES256 token under an unknown kid is refused', function() {
+    refused(fn() => verify(es256(claims(), null, 'nope')), 'Unknown signing key');
+});
+
+test('an EC key that declares another alg is refused', function() {
+    global $EC_X, $EC_Y;
+    foreach (['RS256', 'EdDSA', 'ES384', 'ES512'] as $label) {
+        refused(fn() => verify(es256(claims()), [], platform(['keys' => [ec_jwk($EC_X, $EC_Y, 'ec-1', ['alg' => $label])]])), 'Signing key does not match token algorithm');
+    }
+});
+
+test('an EC key of another curve is refused', function() {
+    global $EC_X, $EC_Y;
+    foreach (['P-384', 'secp256k1', ''] as $crv) {
+        refused(fn() => verify(es256(claims()), [], platform(['keys' => [ec_jwk($EC_X, $EC_Y, 'ec-1', ['crv' => $crv])]])), 'Signing key does not match token algorithm');
+    }
+});
+
+test('an EC key whose coordinates are not 32 bytes is refused', function() {
+    global $EC_X, $EC_Y;
+    $m = 'Signing key does not match token algorithm';
+    refused(fn() => verify(es256(claims()), [], platform(['keys' => [ec_jwk(substr($EC_X, 1), $EC_Y, 'ec-1')]])), $m);
+    refused(fn() => verify(es256(claims()), [], platform(['keys' => [ec_jwk($EC_X, $EC_Y . "\0", 'ec-1')]])), $m);
+});
+
+test('an EC key with a point off the curve is refused', function() {
+    global $EC_X, $EC_Y;
+    $y = $EC_Y;
+    $y[31] = chr((ord($y[31]) + 1) & 0xff);
+    refused(fn() => verify(es256(claims()), [], platform(['keys' => [ec_jwk($EC_X, $y, 'ec-1')]])), 'Invalid signing key');
+});
+
+test('an ES256 token against a key of another kty is refused', function() {
+    global $EC_X, $EC_Y;
+    foreach (['RSA', 'OKP', 'oct', ''] as $kty) {
+        refused(fn() => verify(es256(claims()), [], platform(['keys' => [ec_jwk($EC_X, $EC_Y, 'ec-1', ['kty' => $kty])]])), 'Signing key does not match token algorithm');
+    }
+});
+
+test('an EC key with a private member is skipped', function() {
+    global $EC_X, $EC_Y;
+    refused(fn() => verify(es256(claims()), [], platform(['keys' => [ec_jwk($EC_X, $EC_Y, 'ec-1', ['d' => b64url(str_repeat('a', 32))])]])), 'Unknown signing key');
+});
+
+test('an ES256 token expired beyond the leeway, or not yet valid, is refused', function() {
+    refused(fn() => verify(es256(claims(['exp' => time() - 3600]))), 'Token expired');
+    refused(fn() => verify(es256(claims(['nbf' => time() + 3600]))), 'Token not yet valid');
+    refused(fn() => verify(es256(claims(['iat' => time() + 3600]))), 'Token not yet valid');
+});
+
+test('an ES256 token expired within the leeway is accepted', function() {
+    assert_eq('usr_123', verify(es256(claims(['exp' => time() - 10])), ['leeway' => 60])->sub);
+});
+
+test('an ES256 token still passes the claim checks', function() {
+    refused(fn() => verify(es256(claims(['iss' => 'https://evil.authfi.io']))));
+    refused(fn() => verify(es256(claims(['aud' => ['someone-else']]))));
+    refused(fn() => verify(es256(claims(), null, 'ec-1', 'JWT')), 'Token is not an access token');
 });
 
 echo "\nAccess tokens only:\n";

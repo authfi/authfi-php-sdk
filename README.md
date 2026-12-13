@@ -56,7 +56,9 @@ $claims = $auth->verifyToken($token);
 
 - The signature verifies against the project's published keys. The keys are found by
   discovery: the SDK reads `<issuer>/.well-known/openid-configuration` and fetches the
-  `jwks_uri` it names. RS256 (people, machine clients) and EdDSA (AI agents) are accepted.
+  `jwks_uri` it names. RS256, ES256 (P-256) and EdDSA (Ed25519) are accepted. The published
+  key for the token's `kid` decides the algorithm, and the header `alg` must be the one that
+  key implies. ES256 signatures are the 64-byte `r||s` form.
 - The header `typ` is `at+jwt`. An ID token is refused.
 - `iss` equals the issuer exactly.
 - `aud` contains one of the configured audiences. With no `audience` configured, every

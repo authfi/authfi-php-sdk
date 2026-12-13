@@ -3,6 +3,14 @@
 All notable changes to this package. It follows [Semantic Versioning](https://semver.org): before 1.0 a minor
 version may break, but only with an entry here.
 
+## Unreleased
+
+### Added
+
+- Verification of ES256 access tokens beside RS256 and EdDSA. The key is an EC JWK on P-256 with its point on
+  the curve, and the signature is the 64-byte `r||s` JWS form. The algorithm is chosen by the published key, and
+  the token's header `alg` must equal it.
+
 ## 0.2.0
 
 The first version published to Packagist. Earlier versions were installed from git.
