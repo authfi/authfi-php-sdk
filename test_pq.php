@@ -38,6 +38,14 @@ function test(string $name, callable $fn, bool $needsPq = false): void {
         $fn();
         echo "  ✓ $name\n";
         $passed++;
+    } catch (PqUnavailable $e) {
+        if (getenv('AUTHFI_REQUIRE_PQ') === '1') {
+            echo "  ✗ $name — AUTHFI_REQUIRE_PQ is set but this PHP and OpenSSL cannot verify ML-DSA-44\n";
+            $failed++;
+        } else {
+            echo "  - $name (skipped: needs PHP 8.4+ on OpenSSL 3.5+)\n";
+            $skipped++;
+        }
     } catch (Throwable $e) {
         echo "  ✗ $name — {$e->getMessage()}\n";
         $failed++;
@@ -52,6 +60,10 @@ function eq(mixed $expected, mixed $actual, string $msg = ''): void {
 
 function vec(string $name): array {
     return json_decode(file_get_contents(__DIR__ . '/testdata/pq/' . $name), true, 512, JSON_THROW_ON_ERROR);
+}
+
+/** Raised by sdk() when a test pins ML-DSA-44 on a PHP that cannot verify it. */
+class PqUnavailable extends RuntimeException {
 }
 
 class PqAuthFI extends AuthFI {
@@ -92,6 +104,9 @@ function web(?array $classical = null, ?array $pq = null, array $discovery = [],
 }
 
 function sdk(?callable $web = null, ?array $algorithms = PQ_PIN): PqAuthFI {
+    if ($algorithms !== null && in_array(AuthFI::MLDSA44, $algorithms, true) && !AuthFI::mlDsaSupported()) {
+        throw new PqUnavailable();
+    }
     $a = new PqAuthFI(tenant: 'vectors', issuer: PQ_ISSUER, audience: PQ_AUDIENCE, algorithms: $algorithms);
     $a->web = $web ?? web();
     return $a;
