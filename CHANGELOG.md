@@ -7,6 +7,14 @@ version may break, but only with an entry here.
 
 ### Added
 
+- Verification of ML-DSA-44 (FIPS 204) access tokens through `ext-openssl`, with `algorithms:` naming your API's
+  algorithms (RS256, ES256 and EdDSA by default). The token never chooses: once ML-DSA-44 is named only the ones named
+  pass. Keys are read by `kid` from the post-quantum key set only (`authfi_pq_jwks_uri` in discovery, else
+  `<issuer>/.well-known/jwks-pq.json`); a key set that cannot be read refuses the token (`AuthFIException::$errorCode`
+  `keyset_unavailable`). Needs PHP 8.4 or later on OpenSSL 3.5 or later; naming ML-DSA-44 without them throws a
+  `RuntimeException`. The composite ML-DSA-44-Ed25519 is not verified: a token that names it is refused
+  (`composite_unsupported`) and naming it is an `InvalidArgumentException`. RS256, ES256 and EdDSA verify exactly as
+  before.
 - Verification of ES256 access tokens beside RS256 and EdDSA. The key is an EC JWK on P-256 with its point on
   the curve, and the signature is the 64-byte `r||s` JWS form. The algorithm is chosen by the published key, and
   the token's header `alg` must equal it.

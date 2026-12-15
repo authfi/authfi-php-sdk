@@ -67,6 +67,22 @@ $claims = $auth->verifyToken($token);
 - `exp` is present and in the future, with `leeway` seconds of clock skew (default 60).
 - `sub` is present.
 
+Algorithms this SDK verifies: RS256, ES256, EdDSA and ML-DSA-44 (FIPS 204). It does **not** verify the composite
+ML-DSA-44-Ed25519: a token that names it is refused with `AuthFIException::$errorCode` `composite_unsupported`, and
+naming it in `algorithms` is an `InvalidArgumentException`. `algorithms` names the ones your API's tokens use
+(default RS256, ES256 and EdDSA); the token never chooses:
+
+```php
+$auth = new AuthFI(tenant: 'acme', audience: 'app_xxxxxxxx', algorithms: ['ML-DSA-44', 'RS256']);
+```
+
+Once you name ML-DSA-44 only the ones you name pass, so name RS256 too while classical tokens still arrive. The
+ML-DSA-44 keys are read by `kid` from the post-quantum key set (`authfi_pq_jwks_uri` in discovery, else
+`<issuer>/.well-known/jwks-pq.json`), never from the classical one, and a token whose key set cannot be read is
+refused (`keyset_unavailable`; `alg_not_allowed` for an algorithm you did not name). ML-DSA-44 is verified by
+`ext-openssl` and needs PHP 8.4 or later on OpenSSL 3.5 or later (`openssl version`); on an older PHP or OpenSSL naming
+it throws a `RuntimeException`. Apps verified by PHP on the default algorithms are unaffected.
+
 A custom domain is set with `issuer`. Without it the issuer is `https://<tenant>.authfi.io`.
 The keys are cached for `jwksTtl` seconds (default 300). A token naming an unknown key
 refetches them at most once every 30 seconds.

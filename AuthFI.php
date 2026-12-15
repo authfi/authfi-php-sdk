@@ -28,6 +28,23 @@ use Firebase\JWT\Key;
 class AuthFI {
     /** The only signing algorithms a token may use: RS256, ES256 and EdDSA. The issuer's key for the token's kid decides which one applies. */
     public const ALLOWED_ALGS = ['RS256', 'ES256', 'EdDSA'];
+    /** Post-quantum pure ML-DSA-44 (FIPS 204, RFC 9964): verified through ext-openssl on OpenSSL 3.5 or later and PHP 8.4 or later. */
+    public const MLDSA44 = 'ML-DSA-44';
+    /** The composite ML-DSA-44 + Ed25519. This SDK does not verify it: a token that names it is refused with COMPOSITE_UNSUPPORTED. */
+    public const COMPOSITE = 'ML-DSA-44-Ed25519';
+    /** The algorithms an app may name with `algorithms`. */
+    public const VERIFIED_ALGS = ['RS256', 'ES256', 'EdDSA', 'ML-DSA-44'];
+    /** AuthFIException::$errorCode of a composite token (an `alg` this SDK recognises and does not verify). */
+    public const COMPOSITE_UNSUPPORTED = 'composite_unsupported';
+    /** AuthFIException::$errorCode of a token whose alg the app did not name. */
+    public const ALG_NOT_ALLOWED = 'alg_not_allowed';
+    /** AuthFIException::$errorCode of a post-quantum token whose key set could not be read. */
+    public const KEYSET_UNAVAILABLE = 'keyset_unavailable';
+    public const PQ_JWKS_PATH = '/.well-known/jwks-pq.json';
+    private const MLDSA44_PUBLIC_BYTES = 1312;
+    private const MLDSA44_SIGNATURE_BYTES = 2420;
+    /** DER SubjectPublicKeyInfo prefix of an ML-DSA-44 public key (OID 2.16.840.1.101.3.4.3.17); the 1312 key bytes follow. */
+    private const MLDSA44_SPKI_PREFIX = '30820532300b06096086480165030403110382052100';
     /** DER SubjectPublicKeyInfo prefix of an uncompressed P-256 public key (id-ecPublicKey, prime256v1). */
     private const P256_SPKI_PREFIX = '3059301306072a8648ce3d020106082a8648ce3d030107034200';
     /** An access token's `typ` header (RFC 9068). An ID token carries `JWT`, so it is never accepted. */
@@ -37,7 +54,7 @@ class AuthFI {
     public const MAX_DOC_BYTES = 262144;
     /** An unknown `kid` triggers at most one JWKS refetch per this many seconds. */
     public const JWKS_MIN_REFETCH_SECONDS = 30;
-    private const PRIVATE_JWK_MEMBERS = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k'];
+    private const PRIVATE_JWK_MEMBERS = ['d', 'p', 'q', 'dp', 'dq', 'qi', 'k', 'priv'];
 
     private string $tenant;
     /**
@@ -61,11 +78,16 @@ class AuthFI {
     private string $issuer;
     /** @var string[] */
     private array $audiences;
+    /** @var string[] the algorithms this API's tokens may use. */
+    private array $algorithms;
 
     private ?array $jwks = null;
     private int $jwksFetchedAt = 0;
     private ?string $jwksUri = null;
     private int $jwksUriFetchedAt = 0;
+    private ?string $pqJwksUri = null;
+    private ?array $pqJwks = null;
+    private int $pqJwksFetchedAt = 0;
 
     /**
      * @param string               $tenant   the project slug
@@ -74,6 +96,11 @@ class AuthFI {
      *                                       Discovery, the JWKS and the expected `iss` all come from it.
      * @param string|string[]|null $audience the `aud` value(s) your API accepts. Required to verify tokens:
      *                                       with none configured every token is refused.
+     * @param string[]|null        $algorithms the signature algorithms your API's tokens use, from RS256, ES256, EdDSA
+     *                                       and ML-DSA-44. Null means RS256, ES256 and EdDSA. The token never chooses:
+     *                                       once ML-DSA-44 is named only the named ones pass. Naming ML-DSA-44 needs
+     *                                       PHP 8.4+ on OpenSSL 3.5+ (\RuntimeException otherwise); the composite
+     *                                       ML-DSA-44-Ed25519 is not verified (\InvalidArgumentException).
      */
     public function __construct(
         string $tenant,
@@ -83,7 +110,8 @@ class AuthFI {
         int $jwksTtl = 300,
         int $leeway = 60,
         ?string $issuer = null,
-        string|array|null $audience = null
+        string|array|null $audience = null,
+        ?array $algorithms = null
     ) {
         $this->tenant = $tenant;
         self::$apiKeys ??= new \WeakMap();
@@ -95,6 +123,7 @@ class AuthFI {
         $this->leeway = $leeway;
         $this->issuer = $this->validateIssuer($issuer ?? "https://{$tenant}.authfi.io");
         $this->audiences = $this->validateAudiences($audience);
+        $this->algorithms = $this->validateAlgorithms($algorithms);
     }
 
     /** A configuration object never prints its secret. */
@@ -120,7 +149,8 @@ class AuthFI {
     /**
      * Verify an access token and return its claims.
      *
-     * Requires: a compact JWS of three parts; alg RS256, ES256 or EdDSA, matching the issuer's
+     * Requires: a compact JWS of three parts; alg one of the configured algorithms (RS256, ES256 and EdDSA by
+     * default; ML-DSA-44 when named), matching the issuer's
      * published key for the token's kid; typ at+jwt; a valid signature; iss equal to the
      * configured issuer; aud containing a configured audience; exp present and not past;
      * sub present. Any failure throws AuthFIException (401) with a fixed message that
@@ -146,8 +176,14 @@ class AuthFI {
 
         $header = $this->decodeSegment($parts[0]);
         $alg = $header['alg'] ?? null;
-        if (!is_string($alg) || !in_array($alg, self::ALLOWED_ALGS, true)) {
+        if ($alg === self::COMPOSITE) {
+            throw new AuthFIException('Composite tokens are not supported', 401, self::COMPOSITE_UNSUPPORTED);
+        }
+        if (!is_string($alg) || !in_array($alg, self::VERIFIED_ALGS, true)) {
             throw new AuthFIException('Unsupported token algorithm', 401);
+        }
+        if (!in_array($alg, $this->algorithms, true)) {
+            throw new AuthFIException('Token algorithm not allowed', 401, self::ALG_NOT_ALLOWED);
         }
         $typ = $header['typ'] ?? null;
         if (!is_string($typ) || !in_array(strtolower($typ), self::ACCESS_TOKEN_TYPES, true)) {
@@ -159,6 +195,12 @@ class AuthFI {
         }
         if (array_key_exists('crit', $header)) {
             throw new AuthFIException('Unsupported token header', 401);
+        }
+
+        if ($alg === self::MLDSA44) {
+            $payload = $this->verifyMlDsa44($parts, $kid);
+            $this->validateClaims($payload);
+            return $payload;
         }
 
         $key = $this->signingKey($kid, $alg);
@@ -186,6 +228,71 @@ class AuthFI {
     }
 
     /**
+     * Verify an ML-DSA-44 token: the signature is over `header.payload` with an empty context (RFC 9964),
+     * 2420 bytes, checked by openssl against the key published by `kid` in the post-quantum key set only.
+     *
+     * @param string[] $parts the three compact segments.
+     */
+    private function verifyMlDsa44(array $parts, string $kid): object {
+        $jwk = $this->findJwk($this->readablePqJwks(false), $kid) ?? $this->findJwk($this->readablePqJwks(true), $kid);
+        if ($jwk === null) {
+            throw new AuthFIException('Unknown signing key', 401);
+        }
+        if (!$this->mlDsa44Valid($this->mlDsa44Pem($jwk), $this->b64urlDecode($parts[2]), $parts[0] . '.' . $parts[1])) {
+            throw new AuthFIException('Invalid token signature', 401);
+        }
+        $json = base64_decode(strtr($parts[1], '-_', '+/'), true);
+        $payload = $json === false ? null : json_decode($json, false);
+        if (!is_object($payload)) {
+            throw new AuthFIException('Invalid token', 401);
+        }
+        $this->checkTimes($payload);
+        return $payload;
+    }
+
+    /** One ML-DSA-44 check with an empty context: false for a wrong length, a key openssl cannot load, or a signature that does not verify. */
+    private function mlDsa44Valid(string $pem, string $sig, string $message): bool {
+        if (strlen($sig) !== self::MLDSA44_SIGNATURE_BYTES) {
+            return false;
+        }
+        $key = @openssl_pkey_get_public($pem);
+        $ok = $key !== false && @openssl_verify($message, $sig, $key, 0) === 1;
+        $this->drainOpensslErrors();
+        return $ok;
+    }
+
+    /** The PEM of an AKP (RFC 9964) ML-DSA-44 JWK; a key that is not one for this alg is refused. */
+    private function mlDsa44Pem(array $jwk): string {
+        if (($jwk['kty'] ?? null) !== 'AKP' || ($jwk['alg'] ?? null) !== self::MLDSA44) {
+            throw new AuthFIException('Signing key does not match token algorithm', 401);
+        }
+        $raw = $this->b64urlDecode((string) ($jwk['pub'] ?? ''));
+        if (strlen($raw) !== self::MLDSA44_PUBLIC_BYTES) {
+            throw new AuthFIException('Signing key does not match token algorithm', 401);
+        }
+        return self::spkiPem(hex2bin(self::MLDSA44_SPKI_PREFIX) . $raw);
+    }
+
+    private static function spkiPem(string $der): string {
+        return "-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode($der), 64, "\n") . "-----END PUBLIC KEY-----\n";
+    }
+
+    /** Empty openssl's error queue, so a refused signature leaves nothing for a later call to read. */
+    private function drainOpensslErrors(): void {
+        while (openssl_error_string() !== false) {
+        }
+    }
+
+    /** The post-quantum key set, or a refusal that names it: a set that cannot be read refuses the token. */
+    private function readablePqJwks(bool $force): array {
+        try {
+            return $this->fetchPqJwks($force);
+        } catch (AuthFIException $e) {
+            throw new AuthFIException('Post-quantum key set unavailable', 401, self::KEYSET_UNAVAILABLE);
+        }
+    }
+
+    /**
      * Verify an ES256 token: the 64-byte raw r||s JWS signature is converted to DER and checked
      * with openssl over SHA-256 against the P-256 key. Any other signature length is refused,
      * which includes a DER-encoded signature.
@@ -207,6 +314,12 @@ class AuthFI {
         if (!is_object($payload)) {
             throw new AuthFIException('Invalid token', 401);
         }
+        $this->checkTimes($payload);
+        return $payload;
+    }
+
+    /** exp, nbf and iat against the clock and the leeway. */
+    private function checkTimes(object $payload): void {
         $now = $this->now();
         if (isset($payload->nbf) && is_numeric($payload->nbf) && $payload->nbf > $now + $this->leeway) {
             throw new AuthFIException('Token not yet valid', 401);
@@ -217,7 +330,6 @@ class AuthFI {
         if (isset($payload->exp) && is_numeric($payload->exp) && $now - $this->leeway >= $payload->exp) {
             throw new AuthFIException('Token expired', 401);
         }
-        return $payload;
     }
 
     /** Encode a raw 64-byte r||s ECDSA signature as an ASN.1 DER SEQUENCE of two INTEGERs. */
@@ -281,6 +393,48 @@ class AuthFI {
             throw new \InvalidArgumentException('issuer must be an https URL (http only for localhost) with no path, query or trailing slash');
         }
         return $value;
+    }
+
+    /**
+     * @param string[]|null $value
+     * @return string[]
+     */
+    private function validateAlgorithms(?array $value): array {
+        if ($value === null) {
+            return self::ALLOWED_ALGS;
+        }
+        $names = array_values(array_unique($value));
+        if ($names === [] || array_filter($names, 'is_string') !== $names) {
+            throw new \InvalidArgumentException('algorithms is empty or not a list of names: omit it for the default, or name the algorithms of your API');
+        }
+        if (in_array(self::COMPOSITE, $names, true)) {
+            throw new \InvalidArgumentException('algorithms names ML-DSA-44-Ed25519, which the PHP SDK does not verify (' . self::COMPOSITE_UNSUPPORTED . ')');
+        }
+        $unknown = array_diff($names, self::VERIFIED_ALGS);
+        if ($unknown !== []) {
+            throw new \InvalidArgumentException('algorithms names ' . implode(', ', $unknown) . ', which this SDK does not verify (' . implode(', ', self::VERIFIED_ALGS) . ')');
+        }
+        if (in_array(self::MLDSA44, $names, true) && !$this->mlDsaAvailable()) {
+            throw new \RuntimeException('ML-DSA-44 needs PHP 8.4 or later on OpenSSL 3.5 or later (this is PHP ' . PHP_VERSION . ', ' . OPENSSL_VERSION_TEXT . ')');
+        }
+        return $names;
+    }
+
+    /** The seam the constructor asks whether ML-DSA-44 can be verified here. */
+    protected function mlDsaAvailable(): bool {
+        return self::mlDsaSupported();
+    }
+
+    /** Whether this PHP and its OpenSSL can verify ML-DSA-44: PHP 8.4+ (a digest-less openssl_verify), found by loading a key. */
+    public static function mlDsaSupported(): bool {
+        if (PHP_VERSION_ID < 80400) {
+            return false;
+        }
+        $pem = self::spkiPem(hex2bin(self::MLDSA44_SPKI_PREFIX) . str_repeat("\0", self::MLDSA44_PUBLIC_BYTES));
+        $ok = @openssl_pkey_get_public($pem) !== false;
+        while (openssl_error_string() !== false) {
+        }
+        return $ok;
     }
 
     /**
@@ -429,18 +583,52 @@ class AuthFI {
                 return $this->jwks;
             }
         }
-        $doc = $this->fetchJson($this->discoverJwksUri($now));
-        if (!isset($doc['keys']) || !is_array($doc['keys'])) {
-            throw new AuthFIException('Invalid JWKS response', 401);
-        }
+        $doc = $this->fetchJwksDocument($this->discoverJwksUri($now));
         $this->jwks = $doc;
         $this->jwksFetchedAt = $now;
         return $doc;
     }
 
     /**
+     * The post-quantum JWKS: cached and refetched on the same rules as the classical one, kept apart from it.
+     *
+     * @throws AuthFIException if it cannot be fetched or parsed.
+     */
+    private function fetchPqJwks(bool $force = false): array {
+        $now = $this->now();
+        $age = $now - $this->pqJwksFetchedAt;
+        if ($this->pqJwks !== null) {
+            if (!$force && $age < $this->jwksTtl) {
+                return $this->pqJwks;
+            }
+            if ($force && $age < self::JWKS_MIN_REFETCH_SECONDS) {
+                return $this->pqJwks;
+            }
+        }
+        $this->discoverJwksUri($now);
+        if ($this->pqJwksUri === null) {
+            throw new AuthFIException('Discovery document has no valid authfi_pq_jwks_uri', 401);
+        }
+        $doc = $this->fetchJwksDocument($this->pqJwksUri);
+        $this->pqJwks = $doc;
+        $this->pqJwksFetchedAt = $now;
+        return $doc;
+    }
+
+    private function fetchJwksDocument(string $uri): array {
+        $doc = $this->fetchJson($uri);
+        if (!isset($doc['keys']) || !is_array($doc['keys'])) {
+            throw new AuthFIException('Invalid JWKS response', 401);
+        }
+        return $doc;
+    }
+
+    /**
      * The jwks_uri from <issuer>/.well-known/openid-configuration, falling back to
-     * oauth-authorization-server. The document's issuer must equal ours.
+     * oauth-authorization-server. The document's issuer must equal ours. The post-quantum key
+     * set's URI is learned from the same document: `authfi_pq_jwks_uri`, else
+     * <issuer>/.well-known/jwks-pq.json; an unusable one leaves it null and refuses only
+     * post-quantum tokens.
      */
     private function discoverJwksUri(int $now): string {
         if ($this->jwksUri !== null && ($now - $this->jwksUriFetchedAt) < $this->jwksTtl) {
@@ -464,17 +652,25 @@ class AuthFI {
         if (($doc['issuer'] ?? null) !== $this->issuer) {
             throw new AuthFIException('Discovery issuer mismatch', 401);
         }
-        $uri = $doc['jwks_uri'] ?? null;
+        $uri = $this->checkedJwksUri($doc['jwks_uri'] ?? null);
+        if ($uri === null) {
+            throw new AuthFIException('Discovery document has no valid jwks_uri', 401);
+        }
+        $this->pqJwksUri = $this->checkedJwksUri($doc['authfi_pq_jwks_uri'] ?? $this->issuer . self::PQ_JWKS_PATH);
+        $this->jwksUri = $uri;
+        $this->jwksUriFetchedAt = $now;
+        return $uri;
+    }
+
+    private function checkedJwksUri(mixed $uri): ?string {
         $u = is_string($uri) ? parse_url($uri) : false;
         // Plain http is allowed only for a loopback jwks_uri of a loopback http issuer, so a remote
         // issuer cannot point the SDK at a service on this host.
         $localHttp = is_array($u) && ($u['scheme'] ?? '') === 'http' && $this->isLoopback($u['host'] ?? '')
             && str_starts_with($this->issuer, 'http://');
         if (!is_array($u) || !isset($u['scheme'], $u['host']) || !($u['scheme'] === 'https' || $localHttp)) {
-            throw new AuthFIException('Discovery document has no valid jwks_uri', 401);
+            return null;
         }
-        $this->jwksUri = $uri;
-        $this->jwksUriFetchedAt = $now;
         return $uri;
     }
 
@@ -620,8 +816,11 @@ class AuthFI {
 
 class AuthFIException extends \RuntimeException {
     public int $status;
-    public function __construct(string $message, int $status = 401) {
+    /** A stable name for the refusals a caller may act on (AuthFI::ALG_NOT_ALLOWED, KEYSET_UNAVAILABLE, COMPOSITE_UNSUPPORTED); null for the rest. */
+    public ?string $errorCode;
+    public function __construct(string $message, int $status = 401, ?string $errorCode = null) {
         parent::__construct($message);
         $this->status = $status;
+        $this->errorCode = $errorCode;
     }
 }
