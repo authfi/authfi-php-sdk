@@ -23,3 +23,28 @@ jobs:
           persist-credentials: false
       - run: composer install --no-interaction --no-progress
       - run: php test_authfi.php
+      # Here PHP or OpenSSL is older than ML-DSA needs: the vector tests skip and the refusal tests run.
+      - run: php test_pq.php
+
+  # ML-DSA-44 needs PHP 8.4 or later on OpenSSL 3.5 or later; Debian trixie ships OpenSSL 3.5.
+  pq:
+    runs-on: ${{ vars.SDK_RUNNER || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.4', '8.5']
+    container: php:${{ matrix.php }}-cli-trixie
+    env:
+      AUTHFI_REQUIRE_PQ: '1'
+    steps:
+      - name: Install composer
+        run: |
+          apt-get update -qq && apt-get install -y -qq unzip git >/dev/null
+          curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: openssl version
+      - run: composer install --no-interaction --no-progress
+      - run: php test_authfi.php
+      - run: php test_pq.php

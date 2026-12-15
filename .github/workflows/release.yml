@@ -44,7 +44,8 @@ jobs:
             curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
             composer validate --strict
             composer install --no-interaction --no-progress
-            php test_authfi.php'
+            php test_authfi.php
+            php test_pq.php'
 
   release:
     needs: verify
