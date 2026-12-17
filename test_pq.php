@@ -79,8 +79,8 @@ class PqAuthFI extends AuthFI {
     protected function now(): int {
         return $this->clock ?: time();
     }
-    protected function mlDsaAvailable(): bool {
-        return $this->pqAvailable && parent::mlDsaAvailable();
+    protected function mlDsaAvailable(string $alg = AuthFI::MLDSA44): bool {
+        return $this->pqAvailable && parent::mlDsaAvailable($alg);
     }
 }
 
@@ -244,7 +244,7 @@ test('naming ML-DSA-44 where it cannot be verified is a configuration error', fu
     $refused = false;
     try {
         $b = new class(tenant: 'vectors', issuer: PQ_ISSUER, audience: PQ_AUDIENCE, algorithms: ['ML-DSA-44']) extends PqAuthFI {
-            protected function mlDsaAvailable(): bool {
+            protected function mlDsaAvailable(string $alg = AuthFI::MLDSA44): bool {
                 return false;
             }
         };
@@ -347,13 +347,13 @@ echo "\nPrimitive\n";
 
 test('wycheproof ML-DSA-44: empty-context cases match, a context makes a valid signature fail', function () {
     $a = sdk();
-    $valid = new ReflectionMethod(AuthFI::class, 'mlDsa44Valid');
+    $valid = new ReflectionMethod(AuthFI::class, 'mlDsaValid');
     $seen = 0;
     foreach (vec('kat-wycheproof-mldsa44-verify.json')['groups'] as $g) {
         $raw = hex2bin($g['publicKey']);
         $pem = "-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode(hex2bin('30820532300b06096086480165030403110382052100') . $raw), 64, "\n") . "-----END PUBLIC KEY-----\n";
         foreach ($g['tests'] as $t) {
-            $ok = strlen($raw) === 1312 && $valid->invoke($a, $pem, hex2bin($t['sig']), hex2bin($t['msg']));
+            $ok = strlen($raw) === 1312 && $valid->invoke($a, 'ML-DSA-44', $pem, hex2bin($t['sig']), hex2bin($t['msg']));
             if ($t['ctx'] === '') {
                 eq($t['result'] === 'valid', $ok, 'tcId ' . $t['tcId'] . ': ' . $t['comment']);
             } elseif ($ok) {
@@ -368,12 +368,221 @@ test('wycheproof ML-DSA-44: empty-context cases match, a context makes a valid s
 test('kernel-generated ML-DSA-44 vectors: the plain signature verifies, the context one does not', function () {
     $d = vec('kat-kernel-generated.json')['mldsa44'];
     $a = sdk();
-    $valid = new ReflectionMethod(AuthFI::class, 'mlDsa44Valid');
+    $valid = new ReflectionMethod(AuthFI::class, 'mlDsaValid');
     $pem = "-----BEGIN PUBLIC KEY-----\n" . chunk_split(base64_encode(hex2bin('30820532300b06096086480165030403110382052100') . hex2bin($d['public_key'])), 64, "\n") . "-----END PUBLIC KEY-----\n";
-    eq(true, $valid->invoke($a, $pem, hex2bin($d['signature']), hex2bin($d['message'])));
-    eq(false, $valid->invoke($a, $pem, hex2bin($d['ctx_signature']), hex2bin($d['message'])));
-    eq(false, $valid->invoke($a, $pem, 'short', hex2bin($d['message'])));
+    eq(true, $valid->invoke($a, 'ML-DSA-44', $pem, hex2bin($d['signature']), hex2bin($d['message'])));
+    eq(false, $valid->invoke($a, 'ML-DSA-44', $pem, hex2bin($d['ctx_signature']), hex2bin($d['message'])));
+    eq(false, $valid->invoke($a, 'ML-DSA-44', $pem, 'short', hex2bin($d['message'])));
 }, true);
+
+echo "\nML-DSA-87 agent tokens (opt-in)\n";
+
+const PQ87_PIN = ['ES256', 'ML-DSA-87'];
+
+function web87(?array $pq = null, bool $pqMissing = false): callable {
+    return web(pq: $pq ?? vec('jwks-pq-87.json'), pqMissing: $pqMissing);
+}
+
+/** An SDK with acceptMlDsa87AgentTokens on, over the ML-DSA-87 key set. */
+function sdk87(?callable $web = null, ?array $algorithms = PQ87_PIN, bool $optIn = true): PqAuthFI {
+    if (!AuthFI::mlDsaSupported(AuthFI::MLDSA87)) {
+        throw new PqUnavailable();
+    }
+    $a = new PqAuthFI(tenant: 'vectors', issuer: PQ_ISSUER, audience: PQ_AUDIENCE, algorithms: $algorithms, acceptMlDsa87AgentTokens: $optIn);
+    $a->web = $web ?? web87();
+    return $a;
+}
+
+function token87(string $name): string {
+    foreach (vec('tokens-87.json')['tokens'] as $t) {
+        if ($t['name'] === $name) {
+            return $t['token'];
+        }
+    }
+    throw new RuntimeException("no vector $name");
+}
+
+/** A compact token with a header and payload of our choosing and a signature of $sigBytes zero bytes. */
+function forged(array $header, int $sigBytes): string {
+    $b = fn(string $x) => rtrim(strtr(base64_encode($x), '+/', '-_'), '=');
+    $payload = ['iss' => PQ_ISSUER, 'aud' => PQ_AUDIENCE, 'sub' => 'user-1', 'exp' => 4102444800, 'iat' => 1700000000];
+    return $b(json_encode($header)) . '.' . $b(json_encode($payload)) . '.' . $b(str_repeat("\0", $sigBytes));
+}
+
+test('the ML-DSA-87 vector set is whole', function () {
+    eq(22, count(vec('tokens-87.json')['tokens']));
+    $sig = explode('.', token87('mldsa87_valid'))[2];
+    eq(6170, strlen($sig));
+    eq(2592, strlen(base64_decode(strtr(vec('jwks-pq-87.json')['keys'][0]['pub'], '-_', '+/'))));
+});
+
+$messages87 = [
+    'mldsa87_expired' => 'Token expired',
+    'mldsa87_kid_not_in_pq_jwks' => 'Unknown signing key',
+    'mldsa87_alg_names_mldsa44_key' => 'Signing key does not match token algorithm',
+    'mldsa87_tampered_payload' => 'Invalid token signature',
+    'mldsa87_tampered_signature' => 'Invalid token signature',
+    'mldsa87_truncated_signature' => 'Invalid token signature',
+    'mldsa87_extended_signature' => 'Invalid token signature',
+    'mldsa87_empty_signature' => 'Invalid token',
+    'mldsa87_wrong_audience' => 'Invalid token audience',
+    'alg_none_signed_with_87' => 'Unsupported token algorithm',
+    'mldsa87_wrong_key' => 'Invalid token signature',
+    'mldsa87_header_with_mldsa44_signature' => 'Invalid token signature',
+    'mldsa87_only_in_classical_jwks' => AuthFI::KEYSET_UNAVAILABLE,
+    'mldsa44_not_on_the_allow_list' => AuthFI::ALG_NOT_ALLOWED,
+    'mldsa87_no_kid' => 'Invalid token header',
+    'mldsa87_unknown_crit' => 'Unsupported token header',
+    'alg_mldsa87_lowercase' => 'Unsupported token algorithm',
+    'alg_mldsa87_ed25519_not_a_thing' => 'Unsupported token algorithm',
+    'alg_mldsa87_trailing_space' => 'Unsupported token algorithm',
+    'alg_hs256_signed_with_87' => 'Unsupported token algorithm',
+];
+foreach (vec('tokens-87.json')['tokens'] as $v) {
+    test('87 vector: ' . $v['name'], function () use ($v, $messages87) {
+        $a = sdk87(web87(pqMissing: $v['jwks'] === 'classical'));
+        if ($v['valid']) {
+            eq('user-1', $a->verifyToken($v['token'])->sub);
+            return;
+        }
+        $code = code_of($a, $v['token']);
+        if ($code === null) {
+            throw new RuntimeException('a vector marked invalid was accepted');
+        }
+        if (isset($messages87[$v['name']])) {
+            eq($messages87[$v['name']], $code);
+        } else {
+            throw new RuntimeException('no expected refusal for ' . $v['name'] . ': ' . $code);
+        }
+    }, true);
+}
+
+test('off: an ML-DSA-87 token is an unsupported algorithm and no key set is fetched, whatever the pin', function () {
+    foreach ([null, ['ES256'], PQ_PIN] as $pin) {
+        $a = sdk87(null, $pin, false);
+        eq('Unsupported token algorithm', code_of($a, token87('mldsa87_valid')));
+        eq([], $a->calls);
+    }
+}, true);
+
+test('off: naming ML-DSA-87 in algorithms is a configuration error', function () {
+    try {
+        new PqAuthFI(tenant: 'vectors', issuer: PQ_ISSUER, audience: PQ_AUDIENCE, algorithms: PQ87_PIN);
+    } catch (InvalidArgumentException $e) {
+        return;
+    }
+    throw new RuntimeException('accepted');
+});
+
+test('off: the allow-list stays as it was', function () {
+    eq(['RS256', 'ES256', 'EdDSA'], AuthFI::ALLOWED_ALGS);
+    eq(['RS256', 'ES256', 'EdDSA', 'ML-DSA-44'], AuthFI::VERIFIED_ALGS);
+});
+
+test('on with no algorithms named: classical and ML-DSA-87 pass, ML-DSA-44 does not', function () {
+    $a = sdk87(null, null);
+    eq('user-1', $a->verifyToken(token87('mldsa87_valid'))->sub);
+    eq('user-1', $a->verifyToken(token87('es256_valid'))->sub);
+    eq(AuthFI::ALG_NOT_ALLOWED, code_of($a, token87('mldsa44_not_on_the_allow_list')));
+}, true);
+
+test('on beside ML-DSA-44: both verify, each against its own key', function () {
+    $a = sdk87(null, ['ML-DSA-44']);
+    eq('user-1', $a->verifyToken(token87('mldsa87_valid'))->sub);
+    $a44 = sdk87(web(pq: vec('jwks-pq-87.json')), ['ML-DSA-44']);
+    eq('user-1', $a44->verifyToken(token87('mldsa44_not_on_the_allow_list'))->sub);
+}, true);
+
+test('on: the ML-DSA-87 key is read from the post-quantum set only, never the classical one', function () {
+    $a = sdk87(web87());
+    $a->verifyToken(token87('mldsa87_valid'));
+    eq(true, in_array(PQ_URI, $a->calls, true));
+    eq(false, in_array(CLASSICAL_URI, $a->calls, true));
+    $mixed = vec('jwks-classical.json');
+    $mixed['keys'] = array_merge($mixed['keys'], vec('jwks-pq-87.json')['keys']);
+    $b = sdk87(web(classical: $mixed, pqMissing: true));
+    eq(AuthFI::KEYSET_UNAVAILABLE, code_of($b, token87('mldsa87_valid')));
+}, true);
+
+test('on: a classical key under the same kid is refused', function () {
+    $set = vec('jwks-pq-87.json');
+    $classical = vec('jwks-classical.json')['keys'][0];
+    $set['keys'] = [['kid' => 'pq-87'] + $classical];
+    eq('Signing key does not match token algorithm', code_of(sdk87(web87($set)), token87('mldsa87_valid')));
+}, true);
+
+test('on: an ML-DSA-44 token never verifies against the ML-DSA-87 key under its kid, nor the reverse', function () {
+    $a = sdk87(null, ['ML-DSA-44']);
+    $h44 = forged(['alg' => 'ML-DSA-44', 'kid' => 'pq-87', 'typ' => 'at+jwt'], 2420);
+    eq('Signing key does not match token algorithm', code_of($a, $h44));
+    $h87 = forged(['alg' => 'ML-DSA-87', 'kid' => 'pq-44', 'typ' => 'at+jwt'], 4627);
+    eq('Signing key does not match token algorithm', code_of($a, $h87));
+}, true);
+
+test('on: a key that is not 2,592 bytes is refused', function () {
+    foreach (['AAAA', vec('jwks-pq-87.json')['keys'][1]['pub'], '!!!', ''] as $pub) {
+        $set = vec('jwks-pq-87.json');
+        $set['keys'][0]['pub'] = $pub;
+        eq('Signing key does not match token algorithm', code_of(sdk87(web87($set)), token87('mldsa87_valid')));
+    }
+}, true);
+
+test('on: a key that does not say ML-DSA-87 is refused, so the header never picks the algorithm', function () {
+    foreach ([['alg' => 'ML-DSA-44'], ['alg' => 'ML-DSA-65'], ['kty' => 'OKP'], ['use' => 'enc']] as $bad) {
+        $set = vec('jwks-pq-87.json');
+        $set['keys'][0] = $bad + $set['keys'][0];
+        if (code_of(sdk87(web87($set)), token87('mldsa87_valid')) === null) {
+            throw new RuntimeException('accepted with ' . json_encode($bad));
+        }
+    }
+}, true);
+
+test('on: a key that carries priv is not used', function () {
+    $set = vec('jwks-pq-87.json');
+    $set['keys'][0]['priv'] = 'AAAA';
+    eq('Unknown signing key', code_of(sdk87(web87($set)), token87('mldsa87_valid')));
+}, true);
+
+test('on: a token over the 16 KiB cap is refused', function () {
+    eq('Invalid token', code_of(sdk87(), token87('mldsa87_valid') . str_repeat('A', 16384)));
+}, true);
+
+test('on: an unknown kid refetches the key set at most once per window', function () {
+    $a = sdk87();
+    $a->clock = 1_800_000_000;
+    $a->verifyToken(token87('mldsa87_valid'));
+    for ($i = 0; $i < 5; $i++) {
+        eq('Unknown signing key', code_of($a, token87('mldsa87_kid_not_in_pq_jwks')));
+    }
+    eq(1, count(array_filter($a->calls, fn($u) => $u === PQ_URI)));
+}, true);
+
+test('on, where ML-DSA-87 cannot be verified, is a configuration error that says why', function () {
+    foreach ([null, PQ87_PIN] as $pin) {
+        $a = new PqAuthFI(tenant: 'vectors', issuer: PQ_ISSUER, audience: PQ_AUDIENCE);
+        $refused = false;
+        try {
+            new class(tenant: 'vectors', issuer: PQ_ISSUER, audience: PQ_AUDIENCE, algorithms: $pin, acceptMlDsa87AgentTokens: true) extends PqAuthFI {
+                protected function mlDsaAvailable(string $alg = AuthFI::MLDSA44): bool {
+                    return false;
+                }
+            };
+        } catch (RuntimeException $e) {
+            $refused = str_contains($e->getMessage(), 'ML-DSA-87') && str_contains($e->getMessage(), 'OpenSSL 3.5');
+        }
+        eq(true, $refused);
+    }
+});
+
+test('on does not accept the composite', function () {
+    try {
+        new PqAuthFI(tenant: 'vectors', issuer: PQ_ISSUER, audience: PQ_AUDIENCE, algorithms: ['ML-DSA-44-Ed25519'], acceptMlDsa87AgentTokens: true);
+    } catch (InvalidArgumentException $e) {
+        eq(true, str_contains($e->getMessage(), AuthFI::COMPOSITE_UNSUPPORTED));
+        return;
+    }
+    throw new RuntimeException('accepted');
+});
 
 echo "\nResults: $passed passed, $failed failed, $skipped skipped\n";
 exit($failed > 0 ? 1 : 0);

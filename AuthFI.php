@@ -32,6 +32,8 @@ class AuthFI {
     public const MLDSA44 = 'ML-DSA-44';
     /** The composite ML-DSA-44 + Ed25519. This SDK does not verify it: a token that names it is refused with COMPOSITE_UNSUPPORTED. */
     public const COMPOSITE = 'ML-DSA-44-Ed25519';
+    /** Post-quantum pure ML-DSA-87 (FIPS 204, RFC 9964): the project's agent-token key. Verified only when `acceptMlDsa87AgentTokens` is on. */
+    public const MLDSA87 = 'ML-DSA-87';
     /** The algorithms an app may name with `algorithms`. */
     public const VERIFIED_ALGS = ['RS256', 'ES256', 'EdDSA', 'ML-DSA-44'];
     /** AuthFIException::$errorCode of a composite token (an `alg` this SDK recognises and does not verify). */
@@ -45,6 +47,10 @@ class AuthFI {
     private const MLDSA44_SIGNATURE_BYTES = 2420;
     /** DER SubjectPublicKeyInfo prefix of an ML-DSA-44 public key (OID 2.16.840.1.101.3.4.3.17); the 1312 key bytes follow. */
     private const MLDSA44_SPKI_PREFIX = '30820532300b06096086480165030403110382052100';
+    private const MLDSA87_PUBLIC_BYTES = 2592;
+    private const MLDSA87_SIGNATURE_BYTES = 4627;
+    /** DER SubjectPublicKeyInfo prefix of an ML-DSA-87 public key (OID 2.16.840.1.101.3.4.3.19); the 2592 key bytes follow. */
+    private const MLDSA87_SPKI_PREFIX = '30820a32300b060960864801650304031303820a2100';
     /** DER SubjectPublicKeyInfo prefix of an uncompressed P-256 public key (id-ecPublicKey, prime256v1). */
     private const P256_SPKI_PREFIX = '3059301306072a8648ce3d020106082a8648ce3d030107034200';
     /** An access token's `typ` header (RFC 9068). An ID token carries `JWT`, so it is never accepted. */
@@ -88,6 +94,7 @@ class AuthFI {
     private ?string $pqJwksUri = null;
     private ?array $pqJwks = null;
     private int $pqJwksFetchedAt = 0;
+    private bool $acceptMlDsa87 = false;
 
     /**
      * @param string               $tenant   the project slug
@@ -101,6 +108,11 @@ class AuthFI {
      *                                       once ML-DSA-44 is named only the named ones pass. Naming ML-DSA-44 needs
      *                                       PHP 8.4+ on OpenSSL 3.5+ (\RuntimeException otherwise); the composite
      *                                       ML-DSA-44-Ed25519 is not verified (\InvalidArgumentException).
+     * @param bool                 $acceptMlDsa87AgentTokens opt-in, default false: also accept access tokens signed with the
+     *                                       project's ML-DSA-87 key (`alg` ML-DSA-87), read by `kid` from the post-quantum
+     *                                       key set. It adds ML-DSA-87 to the algorithms above; off, an ML-DSA-87 token is
+     *                                       refused as an unsupported algorithm. Needs PHP 8.4+ on OpenSSL 3.5+
+     *                                       (\RuntimeException otherwise).
      */
     public function __construct(
         string $tenant,
@@ -111,7 +123,8 @@ class AuthFI {
         int $leeway = 60,
         ?string $issuer = null,
         string|array|null $audience = null,
-        ?array $algorithms = null
+        ?array $algorithms = null,
+        bool $acceptMlDsa87AgentTokens = false
     ) {
         $this->tenant = $tenant;
         self::$apiKeys ??= new \WeakMap();
@@ -123,6 +136,7 @@ class AuthFI {
         $this->leeway = $leeway;
         $this->issuer = $this->validateIssuer($issuer ?? "https://{$tenant}.authfi.io");
         $this->audiences = $this->validateAudiences($audience);
+        $this->acceptMlDsa87 = $acceptMlDsa87AgentTokens;
         $this->algorithms = $this->validateAlgorithms($algorithms);
     }
 
@@ -150,7 +164,7 @@ class AuthFI {
      * Verify an access token and return its claims.
      *
      * Requires: a compact JWS of three parts; alg one of the configured algorithms (RS256, ES256 and EdDSA by
-     * default; ML-DSA-44 when named), matching the issuer's
+     * default; ML-DSA-44 when named; ML-DSA-87 when `acceptMlDsa87AgentTokens`), matching the issuer's
      * published key for the token's kid; typ at+jwt; a valid signature; iss equal to the
      * configured issuer; aud containing a configured audience; exp present and not past;
      * sub present. Any failure throws AuthFIException (401) with a fixed message that
@@ -179,7 +193,7 @@ class AuthFI {
         if ($alg === self::COMPOSITE) {
             throw new AuthFIException('Composite tokens are not supported', 401, self::COMPOSITE_UNSUPPORTED);
         }
-        if (!is_string($alg) || !in_array($alg, self::VERIFIED_ALGS, true)) {
+        if (!is_string($alg) || !(in_array($alg, self::VERIFIED_ALGS, true) || ($this->acceptMlDsa87 && $alg === self::MLDSA87))) {
             throw new AuthFIException('Unsupported token algorithm', 401);
         }
         if (!in_array($alg, $this->algorithms, true)) {
@@ -197,8 +211,8 @@ class AuthFI {
             throw new AuthFIException('Unsupported token header', 401);
         }
 
-        if ($alg === self::MLDSA44) {
-            $payload = $this->verifyMlDsa44($parts, $kid);
+        if ($alg === self::MLDSA44 || $alg === self::MLDSA87) {
+            $payload = $this->verifyMlDsa($alg, $parts, $kid);
             $this->validateClaims($payload);
             return $payload;
         }
@@ -228,17 +242,18 @@ class AuthFI {
     }
 
     /**
-     * Verify an ML-DSA-44 token: the signature is over `header.payload` with an empty context (RFC 9964),
-     * 2420 bytes, checked by openssl against the key published by `kid` in the post-quantum key set only.
+     * Verify an ML-DSA-44 or ML-DSA-87 token: the signature is over `header.payload` with an empty context
+     * (RFC 9964), 2420 or 4627 bytes, checked by openssl against the key published by `kid` in the post-quantum key
+     * set only. The key must carry the header's own `alg`: there is no fallback to another key or algorithm.
      *
      * @param string[] $parts the three compact segments.
      */
-    private function verifyMlDsa44(array $parts, string $kid): object {
+    private function verifyMlDsa(string $alg, array $parts, string $kid): object {
         $jwk = $this->findJwk($this->readablePqJwks(false), $kid) ?? $this->findJwk($this->readablePqJwks(true), $kid);
         if ($jwk === null) {
             throw new AuthFIException('Unknown signing key', 401);
         }
-        if (!$this->mlDsa44Valid($this->mlDsa44Pem($jwk), $this->b64urlDecode($parts[2]), $parts[0] . '.' . $parts[1])) {
+        if (!$this->mlDsaValid($alg, $this->mlDsaPem($alg, $jwk), $this->b64urlDecode($parts[2]), $parts[0] . '.' . $parts[1])) {
             throw new AuthFIException('Invalid token signature', 401);
         }
         $json = base64_decode(strtr($parts[1], '-_', '+/'), true);
@@ -250,9 +265,9 @@ class AuthFI {
         return $payload;
     }
 
-    /** One ML-DSA-44 check with an empty context: false for a wrong length, a key openssl cannot load, or a signature that does not verify. */
-    private function mlDsa44Valid(string $pem, string $sig, string $message): bool {
-        if (strlen($sig) !== self::MLDSA44_SIGNATURE_BYTES) {
+    /** One ML-DSA check with an empty context: false for a wrong length, a key openssl cannot load, or a signature that does not verify. */
+    private function mlDsaValid(string $alg, string $pem, string $sig, string $message): bool {
+        if (strlen($sig) !== ($alg === self::MLDSA87 ? self::MLDSA87_SIGNATURE_BYTES : self::MLDSA44_SIGNATURE_BYTES)) {
             return false;
         }
         $key = @openssl_pkey_get_public($pem);
@@ -261,16 +276,17 @@ class AuthFI {
         return $ok;
     }
 
-    /** The PEM of an AKP (RFC 9964) ML-DSA-44 JWK; a key that is not one for this alg is refused. */
-    private function mlDsa44Pem(array $jwk): string {
-        if (($jwk['kty'] ?? null) !== 'AKP' || ($jwk['alg'] ?? null) !== self::MLDSA44) {
+    /** The PEM of an AKP (RFC 9964) JWK for `$alg`; a key that is not one for exactly this alg is refused. */
+    private function mlDsaPem(string $alg, array $jwk): string {
+        if (($jwk['kty'] ?? null) !== 'AKP' || ($jwk['alg'] ?? null) !== $alg) {
             throw new AuthFIException('Signing key does not match token algorithm', 401);
         }
+        $is87 = $alg === self::MLDSA87;
         $raw = $this->b64urlDecode((string) ($jwk['pub'] ?? ''));
-        if (strlen($raw) !== self::MLDSA44_PUBLIC_BYTES) {
+        if (strlen($raw) !== ($is87 ? self::MLDSA87_PUBLIC_BYTES : self::MLDSA44_PUBLIC_BYTES)) {
             throw new AuthFIException('Signing key does not match token algorithm', 401);
         }
-        return self::spkiPem(hex2bin(self::MLDSA44_SPKI_PREFIX) . $raw);
+        return self::spkiPem(hex2bin($is87 ? self::MLDSA87_SPKI_PREFIX : self::MLDSA44_SPKI_PREFIX) . $raw);
     }
 
     private static function spkiPem(string $der): string {
@@ -400,37 +416,45 @@ class AuthFI {
      * @return string[]
      */
     private function validateAlgorithms(?array $value): array {
-        if ($value === null) {
+        if ($value === null && !$this->acceptMlDsa87) {
             return self::ALLOWED_ALGS;
         }
-        $names = array_values(array_unique($value));
+        $names = $value === null ? self::ALLOWED_ALGS : array_values(array_unique($value));
         if ($names === [] || array_filter($names, 'is_string') !== $names) {
             throw new \InvalidArgumentException('algorithms is empty or not a list of names: omit it for the default, or name the algorithms of your API');
         }
         if (in_array(self::COMPOSITE, $names, true)) {
             throw new \InvalidArgumentException('algorithms names ML-DSA-44-Ed25519, which the PHP SDK does not verify (' . self::COMPOSITE_UNSUPPORTED . ')');
         }
-        $unknown = array_diff($names, self::VERIFIED_ALGS);
+        $unknown = array_diff($names, $this->acceptMlDsa87 ? [...self::VERIFIED_ALGS, self::MLDSA87] : self::VERIFIED_ALGS);
         if ($unknown !== []) {
             throw new \InvalidArgumentException('algorithms names ' . implode(', ', $unknown) . ', which this SDK does not verify (' . implode(', ', self::VERIFIED_ALGS) . ')');
         }
-        if (in_array(self::MLDSA44, $names, true) && !$this->mlDsaAvailable()) {
-            throw new \RuntimeException('ML-DSA-44 needs PHP 8.4 or later on OpenSSL 3.5 or later (this is PHP ' . PHP_VERSION . ', ' . OPENSSL_VERSION_TEXT . ')');
+        if ($this->acceptMlDsa87) {
+            $names[] = self::MLDSA87;
+            $names = array_values(array_unique($names));
+        }
+        foreach ([self::MLDSA44, self::MLDSA87] as $pq) {
+            if (in_array($pq, $names, true) && !$this->mlDsaAvailable($pq)) {
+                throw new \RuntimeException($pq . ' needs PHP 8.4 or later on OpenSSL 3.5 or later (this is PHP ' . PHP_VERSION . ', ' . OPENSSL_VERSION_TEXT . ')');
+            }
         }
         return $names;
     }
 
-    /** The seam the constructor asks whether ML-DSA-44 can be verified here. */
-    protected function mlDsaAvailable(): bool {
-        return self::mlDsaSupported();
+    /** The seam the constructor asks whether `$alg` (ML-DSA-44 or ML-DSA-87) can be verified here. */
+    protected function mlDsaAvailable(string $alg = self::MLDSA44): bool {
+        return self::mlDsaSupported($alg);
     }
 
-    /** Whether this PHP and its OpenSSL can verify ML-DSA-44: PHP 8.4+ (a digest-less openssl_verify), found by loading a key. */
-    public static function mlDsaSupported(): bool {
+    /** Whether this PHP and its OpenSSL can verify `$alg`: PHP 8.4+ (a digest-less openssl_verify), found by loading a key. */
+    public static function mlDsaSupported(string $alg = self::MLDSA44): bool {
         if (PHP_VERSION_ID < 80400) {
             return false;
         }
-        $pem = self::spkiPem(hex2bin(self::MLDSA44_SPKI_PREFIX) . str_repeat("\0", self::MLDSA44_PUBLIC_BYTES));
+        $pem = $alg === self::MLDSA87
+            ? self::spkiPem(hex2bin(self::MLDSA87_SPKI_PREFIX) . str_repeat("\0", self::MLDSA87_PUBLIC_BYTES))
+            : self::spkiPem(hex2bin(self::MLDSA44_SPKI_PREFIX) . str_repeat("\0", self::MLDSA44_PUBLIC_BYTES));
         $ok = @openssl_pkey_get_public($pem) !== false;
         while (openssl_error_string() !== false) {
         }

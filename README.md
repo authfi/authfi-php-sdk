@@ -83,6 +83,19 @@ refused (`keyset_unavailable`; `alg_not_allowed` for an algorithm you did not na
 `ext-openssl` and needs PHP 8.4 or later on OpenSSL 3.5 or later (`openssl version`); on an older PHP or OpenSSL naming
 it throws a `RuntimeException`. Apps verified by PHP on the default algorithms are unaffected.
 
+An API that receives AuthFI agent tokens signed with the project's ML-DSA-87 key opts in with
+`acceptMlDsa87AgentTokens: true` (default `false`):
+
+```php
+$auth = new AuthFI(tenant: 'acme', audience: 'app_xxxxxxxx', algorithms: ['ES256'], acceptMlDsa87AgentTokens: true);
+```
+
+On, `ML-DSA-87` is added to the algorithms you named (or to the default ones). The key is read by `kid` from the
+post-quantum key set, must be an `AKP` key whose `alg` is `ML-DSA-87` (2,592-byte public key), and the 4,627-byte
+signature is pure ML-DSA-87 over the JWS signing input with an empty context. An ML-DSA-87 key never verifies an
+ML-DSA-44 token and the reverse; every refusal uses the codes above. Off, an ML-DSA-87 token is refused as an
+unsupported algorithm and no ML-DSA-87 key is read. It needs PHP 8.4 or later on OpenSSL 3.5 or later, like ML-DSA-44.
+
 A custom domain is set with `issuer`. Without it the issuer is `https://<tenant>.authfi.io`.
 The keys are cached for `jwksTtl` seconds (default 300). A token naming an unknown key
 refetches them at most once every 30 seconds.

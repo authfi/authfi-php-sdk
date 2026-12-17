@@ -7,6 +7,11 @@ version may break, but only with an entry here.
 
 ### Added
 
+- Opt-in verification of ML-DSA-87 agent tokens: `new AuthFI(..., acceptMlDsa87AgentTokens: true)` (default `false`,
+  so nothing changes for an existing app). Same rules as ML-DSA-44: the key comes by `kid` from the post-quantum key
+  set (`AKP`, `alg` ML-DSA-87, 2,592-byte key), the header `alg` must equal the key's, the 4,627-byte signature is pure
+  ML-DSA-87 with an empty context, and the post-quantum refusal codes are unchanged. Needs PHP 8.4 or later on
+  OpenSSL 3.5 or later; the constructor throws a `RuntimeException` without them.
 - Verification of ML-DSA-44 (FIPS 204) access tokens through `ext-openssl`, with `algorithms:` naming your API's
   algorithms (RS256, ES256 and EdDSA by default). The token never chooses: once ML-DSA-44 is named only the ones named
   pass. Keys are read by `kid` from the post-quantum key set only (`authfi_pq_jwks_uri` in discovery, else
