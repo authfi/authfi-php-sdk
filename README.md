@@ -2,7 +2,7 @@
 
 Official PHP SDK for [AuthFI](https://authfi.io) — the identity control plane.
 
-It verifies the access tokens AuthFI issues, for people and for AI agents, and checks
+It verifies the Bearer access tokens AuthFI issues, for people and for AI agents, and checks
 roles and permissions on the claims.
 
 ## Install
@@ -66,6 +66,8 @@ $claims = $auth->verifyToken($token);
   refused as an audience.
 - `exp` is present and in the future, with `leeway` seconds of clock skew (default 60).
 - `sub` is present.
+- The token is not bound to a key. One that carries `cnf` or `authfi_mandate` is not a Bearer token and is refused
+  (`AuthFIException::$errorCode` `token_dpop_proof_required`).
 
 Algorithms this SDK verifies: RS256, ES256, EdDSA and ML-DSA-44 (FIPS 204). It does **not** verify the composite
 ML-DSA-44-Ed25519: a token that names it is refused with `AuthFIException::$errorCode` `composite_unsupported`, and

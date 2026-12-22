@@ -5,6 +5,11 @@ version may break, but only with an entry here.
 
 ## Unreleased
 
+### Changed
+
+- A key-bound token (one carrying `cnf` or `authfi_mandate`) is refused when presented as a Bearer token, with
+  `AuthFIException::$errorCode` `token_dpop_proof_required`.
+
 ### Added
 
 - Opt-in verification of ML-DSA-87 agent tokens: `new AuthFI(..., acceptMlDsa87AgentTokens: true)` (default `false`,
