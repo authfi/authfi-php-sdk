@@ -30,6 +30,8 @@ class AuthFI {
     public const ALLOWED_ALGS = ['RS256', 'ES256', 'EdDSA'];
     /** Post-quantum pure ML-DSA-44 (FIPS 204, RFC 9964): verified through ext-openssl on OpenSSL 3.5 or later and PHP 8.4 or later. */
     public const MLDSA44 = 'ML-DSA-44';
+    /** AuthFIException::$errorCode of a key-bound token (`cnf` or `authfi_mandate`) presented as a Bearer token. */
+    public const DPOP_PROOF_REQUIRED = 'token_dpop_proof_required';
     /** The composite ML-DSA-44 + Ed25519. This SDK does not verify it: a token that names it is refused with COMPOSITE_UNSUPPORTED. */
     public const COMPOSITE = 'ML-DSA-44-Ed25519';
     /** Post-quantum pure ML-DSA-87 (FIPS 204, RFC 9964): the project's agent-token key. Verified only when `acceptMlDsa87AgentTokens` is on. */
@@ -167,7 +169,7 @@ class AuthFI {
      * default; ML-DSA-44 when named; ML-DSA-87 when `acceptMlDsa87AgentTokens`), matching the issuer's
      * published key for the token's kid; typ at+jwt; a valid signature; iss equal to the
      * configured issuer; aud containing a configured audience; exp present and not past;
-     * sub present. Any failure throws AuthFIException (401) with a fixed message that
+     * sub present; neither `cnf` nor `authfi_mandate` (a key-bound token is not a Bearer token). Any failure throws AuthFIException (401) with a fixed message that
      * never contains the token.
      *
      * @return object decoded claims (stdClass).
@@ -392,6 +394,10 @@ class AuthFI {
         $sub = $claims->sub ?? null;
         if (!is_string($sub) || $sub === '') {
             throw new AuthFIException('Invalid token subject', 401);
+        }
+
+        if (($claims->cnf ?? null) !== null || ($claims->authfi_mandate ?? null) !== null) {
+            throw new AuthFIException('A sender-constrained token was presented as a Bearer token.', 401, self::DPOP_PROOF_REQUIRED);
         }
     }
 

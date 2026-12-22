@@ -1146,5 +1146,33 @@ test('a trailing-dot host is still AuthFI\'s own audience', function() {
     assert_throws(InvalidArgumentException::class, fn() => new AuthFI('acme', null, audience: 'https://acme.authfi.io./gateway/mcp'));
 });
 
+test('a key-bound token is refused as a Bearer token, under each algorithm', function() {
+    $bound = [
+        ['cnf' => ['jkt' => 'thumbprint']],
+        ['cnf' => ['x5t#S256' => 'thumbprint']],
+        ['cnf' => (object) []],
+        ['cnf' => 'anything'],
+        ['authfi_mandate' => ['id' => 'mdt_1']],
+    ];
+    foreach (['rs256', 'es256', 'eddsa'] as $sign) {
+        foreach ($bound as $extra) {
+            $e = refused(fn() => verify($sign(claims($extra))), 'A sender-constrained token was presented as a Bearer token.');
+            assert_eq('token_dpop_proof_required', $e->errorCode);
+            assert_eq(401, $e->status);
+        }
+        assert_eq('usr_123', verify($sign(claims(['cnf' => null])))->sub);
+    }
+});
+
+test('authenticate refuses a key-bound token too', function() {
+    $prev = $_SERVER['HTTP_AUTHORIZATION'] ?? null;
+    $_SERVER['HTTP_AUTHORIZATION'] = 'Bearer ' . rs256(claims(['cnf' => ['jkt' => 't']]));
+    try {
+        refused(fn() => client()->authenticate(), 'A sender-constrained token was presented as a Bearer token.');
+    } finally {
+        if ($prev === null) unset($_SERVER['HTTP_AUTHORIZATION']); else $_SERVER['HTTP_AUTHORIZATION'] = $prev;
+    }
+});
+
 echo "Results: $passed passed, $failed failed\n";
 exit($failed > 0 ? 1 : 0);
