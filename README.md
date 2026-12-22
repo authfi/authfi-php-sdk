@@ -2,8 +2,11 @@
 
 Official PHP SDK for [AuthFI](https://authfi.io) — the identity control plane.
 
-It verifies the Bearer access tokens AuthFI issues, for people and for AI agents, and checks
+It verifies the Bearer access tokens AuthFI issues, and checks
 roles and permissions on the claims.
+
+**An API built on this SDK refuses AI agent tokens** (`token_dpop_proof_required`): an agent token is bound to a key,
+so it is not a Bearer token.
 
 ## Install
 
@@ -85,8 +88,9 @@ refused (`keyset_unavailable`; `alg_not_allowed` for an algorithm you did not na
 `ext-openssl` and needs PHP 8.4 or later on OpenSSL 3.5 or later (`openssl version`); on an older PHP or OpenSSL naming
 it throws a `RuntimeException`. Apps verified by PHP on the default algorithms are unaffected.
 
-An API that receives AuthFI agent tokens signed with the project's ML-DSA-87 key opts in with
-`acceptMlDsa87AgentTokens: true` (default `false`):
+ML-DSA-87, the algorithm of a project's ML-DSA-87 key, is verified when you ask with
+`acceptMlDsa87AgentTokens: true` (default `false`). A key-bound agent token is refused
+(`token_dpop_proof_required`) with the option on or off:
 
 ```php
 $auth = new AuthFI(tenant: 'acme', audience: 'app_xxxxxxxx', algorithms: ['ES256'], acceptMlDsa87AgentTokens: true);
